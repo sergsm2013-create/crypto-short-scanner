@@ -11,14 +11,13 @@ CHAT_ID = os.environ.get("CHAT_ID")
 HEADERS = {'User-Agent': 'Mozilla/5.0'}
 
 # ==========================================
-# НАСТРОЙКИ БОТА
+# НАСТРОЙКИ БОТА (ЛИДЕРЫ РОСТА)
 # ==========================================
-MIN_VOLUME_USDT = 3_000_000  # Минимальный объем торгов (отсеиваем мусор)
-MIN_24H_CHANGE = 10.0        # Ищем монеты с ростом от 10% за сутки
-MAX_SIGNALS_PER_RUN = 5      # Максимум сигналов за один запуск
+MIN_VOLUME_USDT = 5_000_000  # Объем от 5 млн (чтобы влезть и выйти без проскальзывания)
+MIN_24H_CHANGE = 15.0        # Ищем монеты с ростом от 15% за сутки (лидеры)
+MAX_SIGNALS_PER_RUN = 3      # Максимум 3 сигнала за раз
 
 def send_telegram_photo(photo_path, caption):
-    """Отправка графика в Telegram"""
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     try:
         with open(photo_path, 'rb') as photo:
@@ -27,28 +26,28 @@ def send_telegram_photo(photo_path, caption):
         print(f"TG photo error: {e}")
 
 # ==========================================
-# РАСЧЕТ ИНДИКАТОРОВ (RSI + STOCHASTIC)
+# ИНДИКАТОРЫ (RSI + STOCHASTIC)
 # ==========================================
 def calculate_oscillators(df):
-    # 1. RSI (14 периодов)
+    # RSI (14)
     delta = df['close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / (loss + 1e-9)
     df['rsi'] = 100 - (100 / (1 + rs))
     
-    # 2. Stochastic (14, 3, 3)
+    # Stochastic (14, 3, 3)
     low14 = df['low'].rolling(window=14).min()
     high14 = df['high'].rolling(window=14).max()
     df['stoch_k'] = 100 * (df['close'] - low14) / (high14 - low14 + 1e-9)
     df['stoch_d'] = df['stoch_k'].rolling(window=3).mean()
-    
     return df
 
 # ==========================================
-# ПОИСК EMA НА 1H И 15M
+# ПОИСК ЦЕЛЕЙ (EMA НА 1H И 15M ВНИЗУ)
 # ==========================================
-def get_intraday_emas(sym, exchange, current_price):
+def get_target_emas(sym, exchange, current_price):
+    """Ищем поддержки (EMA) НИЖЕ текущей цены, чтобы забрать профит"""
     emas = {}
     timeframes = {"MEXC": [("Min60", "1H"), ("Min15", "15m")], "Bitget": [("1H", "1H"), ("15m", "15m")]}
     
@@ -58,44 +57,33 @@ def get_intraday_emas(sym, exchange, current_price):
                 res = requests.get(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval={tf}", headers=HEADERS, timeout=3).json()
                 if res.get('success') and 'close' in res['data']: 
                     df = pd.DataFrame({'close': res['data']['close']})
-                else: 
-                    continue
+                else: continue
             elif exchange == 'Bitget':
                 res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity={tf}&limit=200", headers=HEADERS, timeout=3).json()
                 if res.get('code') == '00000' and res.get('data'):
                     df = pd.DataFrame(res['data'], columns=['time', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
                     df['close'] = df['close'].astype(float)
-                else: 
-                    continue
+                else: continue
 
-            # Ищем EMA 7, 14, 28, 50
-            for span in [7, 14, 28, 50]:
+            for span in [7, 14, 28, 50, 100]:
                 if len(df) >= span:
                     val = df['close'].ewm(span=span, adjust=False).mean().iloc[-1]
-                    # Нам нужны только EMA, которые ВЫШЕ текущей цены (цели для шорта)
-                    if val > current_price:
-                        diff_pct = ((val - current_price) / current_price) * 100
-                        if diff_pct <= 3.0: # Ищем только близкие цели (до 3%)
+                    # Ищем EMA НИЖЕ цены (куда упадет цена)
+                    if val < current_price:
+                        diff_pct = ((current_price - val) / current_price) * 100
+                        if diff_pct <= 4.0: # Цель не дальше 4%
                             emas[f"{tf_name} EMA {span}"] = {'val': val, 'diff': diff_pct}
             time.sleep(0.1)
-        except: 
-            pass
+        except: pass
     return emas
 
-# ==========================================
-# СБОР ДАННЫХ 15M
-# ==========================================
 def get_15m_data(sym, exchange):
     try:
         if exchange == 'MEXC':
             res = requests.get(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval=Min15", headers=HEADERS, timeout=3).json()
             if res.get('success'):
                 data = res['data']
-                return pd.DataFrame({
-                    'time': pd.to_datetime(data['time'], unit='s'), 
-                    'open': data['open'], 'high': data['high'], 'low': data['low'], 
-                    'close': data['close'], 'volume': data['vol']
-                })
+                return pd.DataFrame({'time': pd.to_datetime(data['time'], unit='s'), 'open': data['open'], 'high': data['high'], 'low': data['low'], 'close': data['close'], 'volume': data['vol']})
         elif exchange == 'Bitget':
             res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity=15m&limit=200", headers=HEADERS, timeout=3).json()
             if res.get('code') == '00000':
@@ -103,17 +91,15 @@ def get_15m_data(sym, exchange):
                 df = pd.DataFrame(data, columns=['time', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
                 df = df.iloc[::-1]
                 df['time'] = pd.to_datetime(df['time'].astype(float), unit='ms')
-                for col in ['open', 'high', 'low', 'close', 'volume']: 
-                    df[col] = df[col].astype(float)
+                for col in ['open', 'high', 'low', 'close', 'volume']: df[col] = df[col].astype(float)
                 return df
-    except: 
-        pass
+    except: pass
     return None
 
 # ==========================================
-# СБОР ВСЕХ МОНЕТ С БИРЖ
+# СБОР ЛИДЕРОВ РОСТА
 # ==========================================
-def get_all_coins():
+def get_top_gainers():
     coins = []
     # MEXC
     try:
@@ -125,8 +111,7 @@ def get_all_coins():
                     change24h = float(c.get('riseFallRate', 0)) * 100
                     if vol > MIN_VOLUME_USDT and change24h >= MIN_24H_CHANGE:
                         coins.append({'ex': 'MEXC', 'sym': c['symbol'], 'price': float(c['lastPrice']), 'change24h': change24h})
-    except: 
-        pass
+    except: pass
     
     # BITGET
     try:
@@ -138,104 +123,83 @@ def get_all_coins():
                     change24h = float(c.get('change24h', 0)) * 100
                     if vol > MIN_VOLUME_USDT and change24h >= MIN_24H_CHANGE:
                         coins.append({'ex': 'Bitget', 'sym': c['symbol'], 'price': float(c['lastPr']), 'change24h': change24h})
-    except: 
-        pass
+    except: pass
     
-    # Сортируем по росту (сначала самые бешеные)
+    # Сортируем по росту (лидеры сверху)
     return sorted(coins, key=lambda x: x['change24h'], reverse=True)
 
-# ==========================================
-# ГЛАВНАЯ ФУНКЦИЯ
-# ==========================================
 def main():
-    if not BOT_TOKEN or not CHAT_ID: 
-        sys.exit(1)
+    if not BOT_TOKEN or not CHAT_ID: sys.exit(1)
     
-    all_coins = get_all_coins()
+    top_coins = get_top_gainers()
     found = 0
     
-    for coin in all_coins:
-        if found >= MAX_SIGNALS_PER_RUN: 
-            break
+    for coin in top_coins:
+        if found >= MAX_SIGNALS_PER_RUN: break
             
         sym, ex, current_price, change24h = coin['sym'], coin['ex'], coin['price'], coin['change24h']
         df = get_15m_data(sym, ex)
-        if df is None or len(df) < 30: 
-            continue
+        if df is None or len(df) < 30: continue
         
-        # 1. Считаем RSI и Stoch
         df = calculate_oscillators(df)
         last = df.iloc[-1]
+        prev = df.iloc[-2]
         
         rsi = last['rsi']
         stoch_k = last['stoch_k']
         
-        # 2. Проверяем импульс (памп прямо сейчас)
-        open_p = last['open']
-        current_pump = ((current_price - open_p) / open_p) * 100
+        # 🚨 ЛОВИМ ИСТОЩЕНИЕ (ПЕРВАЯ КРАСНАЯ СВЕЧА ПОСЛЕ ПАМПА) 🚨
+        # 1. Индикаторы в зоне перекупленности
+        is_overbought = rsi > 75 and stoch_k > 85
         
-        current_vol = last['volume']
-        avg_vol = df['volume'].iloc[-20:-1].mean()
-        vol_ratio = current_vol / avg_vol if avg_vol > 0 else 0
+        # 2. Цена делает локальный максимум, но закрывается ниже (медвежья свеча)
+        is_red_candle = last['close'] < last['open']
         
-        # Если свеча вялая (нет пампа и нет объема) - пропускаем
-        if current_pump < 1.0 and vol_ratio < 2.0: 
-            continue
+        # 3. Предыдущая свеча была зеленой (памп)
+        prev_was_green = prev['close'] > prev['open']
 
-        # 🚨 ФИЛЬТР ОСЦИЛЛЯТОРОВ (Ищем только перекупленность) 🚨
-        is_overbought = rsi > 70 and stoch_k > 80
-        
-        if not is_overbought:
-            continue # Если нет перегрева, идем к следующей монете
-
-        # 3. Ищем цели (EMA)
-        emas = get_intraday_emas(sym, ex, current_price)
-        
-        ema_text = ""
-        if emas:
-            sorted_emas = sorted(emas.items(), key=lambda x: x[1]['diff'])
-            for name, data in sorted_emas[:3]:
-                ema_text += f"├ <b>{name}:</b> <code>{data['val']:.4f}</code> (+{data['diff']:.1f}%)\n"
-        else:
-            ema_text = "⚠️ <i>Ближайших EMA (1H/15m) над ценой нет.</i>"
-
-        # 4. Рисуем график с RSI и Stoch (100 СВЕЧЕЙ)
-        chart_file = f"{sym}_scalp.png"
-        
-        # ИСПРАВЛЕНИЕ: Берем 100 свечей для графика
-        df_plot = df.tail(100).copy() 
-        df_plot.set_index('time', inplace=True)
-        
-        apds = [
-            mpf.make_addplot(df_plot['rsi'], panel=2, color='purple', ylabel='RSI'),
-            mpf.make_addplot(df_plot['stoch_k'], panel=3, color='blue', ylabel='Stoch')
-        ]
-        
-        mpf.plot(
-            df_plot, 
-            type='candle', style='yahoo', volume=True, addplot=apds, 
-            savefig=chart_file, title=f"{sym} 15m | RSI: {rsi:.0f} Stoch: {stoch_k:.0f}", 
-            tight_layout=True
-        )
-
-        # 5. Отправляем сигнал
-        text = f"🔥 <b>ПЕРЕГРЕВ + ЦЕЛЬ!</b>\n"
-        text += f"🏦 <b>{ex}</b> | 🪙 <b>{sym.split('_')[0]}</b>\n\n"
-        text += f"📈 <b>Рост 24ч: {change24h:+.1f}%</b>\n"
-        text += f"⚡️ <b>Импульс 15м: {current_pump:+.2f}% (Vol x{vol_ratio:.1f})</b>\n\n"
-        text += f"🌡 <b>Индикаторы:</b>\n"
-        text += f"├ RSI: <b>{rsi:.1f}</b> (Перекупленность 🔥)\n"
-        text += f"└ Stochastic: <b>{stoch_k:.1f}</b> (Выше 80 🔥)\n\n"
-        text += f"🎯 <b>Цели (1H / 15m):</b>\n{ema_text}\n"
-        text += f"<i>👆 Ставь лимитку на EMA. Индикаторы подтверждают шорт!</i>"
-
-        send_telegram_photo(chart_file, text)
-        
-        if os.path.exists(chart_file): 
-            os.remove(chart_file)
+        if is_overbought and is_red_candle and prev_was_green:
             
-        found += 1
-        time.sleep(1)
+            # Ищем цели (куда упадет цена)
+            targets = get_target_emas(sym, ex, current_price)
+            
+            target_text = ""
+            if targets:
+                sorted_targets = sorted(targets.items(), key=lambda x: x[1]['diff'])
+                for name, data in sorted_targets[:2]: # Берем 2 ближайшие цели
+                    target_text += f"├ <b>{name}:</b> <code>{data['val']:.4f}</code> (-{data['diff']:.1f}%)\n"
+            else:
+                target_text = "⚠️ <i>Ближайших EMA снизу нет.</i>"
+
+            chart_file = f"{sym}_top.png"
+            df_plot = df.tail(100).copy()
+            df_plot.set_index('time', inplace=True)
+            
+            apds = [
+                mpf.make_addplot(df_plot['rsi'], panel=2, color='purple', ylabel='RSI'),
+                mpf.make_addplot(df_plot['stoch_k'], panel=3, color='blue', ylabel='Stoch')
+            ]
+            
+            mpf.plot(
+                df_plot, type='candle', style='yahoo', volume=True, addplot=apds, 
+                savefig=chart_file, title=f"{sym} 15m | TOP EXHAUSTION", tight_layout=True
+            )
+
+            text = f"🏆 <b>ЛИДЕР РОСТА: ИСТОЩЕНИЕ!</b>\n"
+            text += f"🏦 <b>{ex}</b> | 🪙 <b>{sym.split('_')[0]}</b>\n\n"
+            text += f"🔥 <b>Рост 24ч: {change24h:+.1f}%</b>\n"
+            text += f"💰 Текущая цена: <code>{current_price:.4f}</code>\n\n"
+            text += f"🌡 <b>Индикаторы (Перегрев):</b>\n"
+            text += f"├ RSI: <b>{rsi:.1f}</b> 🔥\n"
+            text += f"└ Stoch: <b>{stoch_k:.1f}</b> 🔥\n\n"
+            text += f"🕯 <b>Паттерн:</b> Первая красная свеча после пампа\n\n"
+            text += f"🎯 <b>Цели (Куда упадет):</b>\n{target_text}\n"
+            text += f"<i>👆 Это лидер роста. Толпа скупила всё. Ждем слива!</i>"
+
+            send_telegram_photo(chart_file, text)
+            if os.path.exists(chart_file): os.remove(chart_file)
+            found += 1
+            time.sleep(1)
 
 if __name__ == "__main__":
     main()
