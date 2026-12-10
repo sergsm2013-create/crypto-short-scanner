@@ -21,46 +21,31 @@ def send_telegram_text(text):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     try:
         requests.post(url, data={'chat_id': CHAT_ID, 'text': text, 'parse_mode': 'HTML'}, headers=HEADERS, timeout=10)
-    except Exception as e: 
-        print(f"TG text error: {e}")
+    except Exception as e: print(f"TG text error: {e}")
 
 def send_telegram_photo(photo_path, caption):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
     try:
         with open(photo_path, 'rb') as photo:
             requests.post(url, files={'photo': photo}, data={'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'HTML'}, headers=HEADERS, timeout=15)
-    except Exception as e: 
-        print(f"TG photo error: {e}")
+    except Exception as e: print(f"TG photo error: {e}")
 
 # ==========================================
-# 🛑 ГЛОБАЛЬНЫЙ ФИЛЬТР: ТРЕНД БИТКОИНА
+# ФИЛЬТР БИТКОИНА
 # ==========================================
 def get_btc_trend():
-    """Смотрит на дневной график BTC. Если цена выше EMA 50 - рынок бычий."""
     try:
-        # Берем дневные свечи BTC с MEXC
         url = "https://contract.mexc.com/api/v1/contract/kline/BTC_USDT?interval=Day1"
         res = requests.get(url, headers=HEADERS, timeout=10).json()
-        
         if not res.get('success'): return "UNKNOWN"
-        
         closes = [float(c) for c in res['data']['close']]
         df = pd.DataFrame({'close': closes})
-        
-        # Считаем EMA 50 на дневке
         ema50 = df['close'].ewm(span=50, adjust=False).mean().iloc[-1]
-        current_price = closes[-1]
-        
-        if current_price > ema50:
-            return "BULLISH"
-        else:
-            return "BEARISH"
-    except Exception as e:
-        print(f"Ошибка BTC фильтра: {e}")
-        return "UNKNOWN"
+        return "BULLISH" if closes[-1] > ema50 else "BEARISH"
+    except: return "UNKNOWN"
 
 # ==========================================
-# ИНДИКАТОРЫ (RSI + STOCHASTIC)
+# ИНДИКАТОРЫ
 # ==========================================
 def calculate_oscillators(df):
     delta = df['close'].diff()
@@ -72,15 +57,15 @@ def calculate_oscillators(df):
     low14 = df['low'].rolling(window=14).min()
     high14 = df['high'].rolling(window=14).max()
     df['stoch_k'] = 100 * (df['close'] - low14) / (high14 - low14 + 1e-9)
-    df['stoch_d'] = df['stoch_k'].rolling(window=3).mean()
     return df
 
 # ==========================================
-# ПОИСК ЦЕЛЕЙ (EMA СНИЗУ ДЛЯ ТЕЙКА)
+# ПОИСК ГЛУБОКИХ ЦЕЛЕЙ (1H и 4H)
 # ==========================================
-def get_target_emas(sym, exchange, current_price):
+def get_deep_correction_targets(sym, exchange, current_price):
+    """Ищем цели ТОЛЬКО на старших ТФ, и только те, что дальше 5%"""
     emas = {}
-    timeframes = {"MEXC": [("Min60", "1H"), ("Min15", "15m")], "Bitget": [("1H", "1H"), ("15m", "15m")]}
+    timeframes = {"MEXC": [("Hour4", "4H"), ("Min60", "1H")], "Bitget": [("4H", "4H"), ("1H", "1H")]}
     
     for tf, tf_name in timeframes[exchange]:
         try:
@@ -96,16 +81,20 @@ def get_target_emas(sym, exchange, current_price):
                     df['close'] = df['close'].astype(float)
                 else: continue
 
-            for span in [7, 14, 28, 50, 100]:
+            for span in [14, 28, 50, 100, 200]:
                 if len(df) >= span:
                     val = df['close'].ewm(span=span, adjust=False).mean().iloc[-1]
+                    # Ищем EMA ниже цены
                     if val < current_price:
                         diff_pct = ((current_price - val) / current_price) * 100
-                        if diff_pct <= 4.0: 
+                        # Берем цели ТОЛЬКО дальше 5% (это и есть полноценная коррекция)
+                        if 5.0 <= diff_pct <= 30.0: 
                             emas[f"{tf_name} EMA {span}"] = {'val': val, 'diff': diff_pct}
             time.sleep(0.1)
         except: pass
-    return emas
+    
+    # Сортируем от ближней к дальней
+    return dict(sorted(emas.items(), key=lambda item: item[1]['diff']))
 
 def get_15m_data(sym, exchange):
     try:
@@ -153,15 +142,9 @@ def get_top_gainers():
 def main():
     if not BOT_TOKEN or not CHAT_ID: sys.exit(1)
     
-    # 🛑 1. ПРОВЕРКА ТРЕНДА BTC
     btc_trend = get_btc_trend()
-    print(f"Глобальный тренд BTC: {btc_trend}")
-    
-    # Если BTC растет, мы не шортим альты
     if btc_trend == "BULLISH":
-        print("Бот остановлен: Рынок бычий (BTC выше EMA 50 на дневке). Шорты запрещены!")
-        # Раскомментируйте, если хотите получать уведомление
-        # send_telegram_text("🛑 <b>Сканер остановлен</b>\nBTC растет. Шортить альткоины сейчас опасно.")
+        print("Бот остановлен: Рынок бычий (BTC выше EMA 50). Шорты запрещены!")
         return
 
     top_coins = get_top_gainers()
@@ -181,23 +164,26 @@ def main():
         rsi = last['rsi']
         stoch_k = last['stoch_k']
         
-        # Ловим истощение (перекупленность + первая красная свеча)
-        is_overbought = rsi > 75 and stoch_k > 85
-        is_red_candle = last['close'] < last['open']
-        prev_was_green = prev['close'] > prev['open']
+        # 🚨 ЛОВИМ СИЛЬНЫЙ РАЗВОРОТ (Поглощение)
+        is_overbought = rsi > 80 and stoch_k > 90
+        # Текущая свеча красная И её тело больше тела предыдущей зеленой (медвежье поглощение)
+        is_bearish_engulfing = (last['close'] < last['open']) and ((last['open'] - last['close']) > (prev['close'] - prev['open']))
 
-        if is_overbought and is_red_candle and prev_was_green:
+        if is_overbought and is_bearish_engulfing:
             
-            targets = get_target_emas(sym, ex, current_price)
-            target_text = ""
-            if targets:
-                sorted_targets = sorted(targets.items(), key=lambda x: x[1]['diff'])
-                for name, data in sorted_targets[:2]:
-                    target_text += f"├ <b>{name}:</b> <code>{data['val']:.4f}</code> (-{data['diff']:.1f}%)\n"
-            else:
-                target_text = "⚠️ <i>Ближайших EMA снизу нет.</i>"
+            # Ищем ГЛУБОКИЕ цели (только старшие ТФ и только дальше 5%)
+            targets = get_deep_correction_targets(sym, ex, current_price)
+            
+            if not targets:
+                continue # Если целей на 5%+ нет, пропускаем монету
 
-            chart_file = f"{sym}_top.png"
+            target_text = ""
+            # Берем первые 3 глубокие цели
+            for i, (name, data) in enumerate(targets.items()):
+                if i >= 3: break
+                target_text += f"├ <b>{name}:</b> <code>{data['val']:.4f}</code> (-{data['diff']:.1f}%)\n"
+
+            chart_file = f"{sym}_correction.png"
             df_plot = df.tail(100).copy()
             df_plot.set_index('time', inplace=True)
             
@@ -208,18 +194,19 @@ def main():
             
             mpf.plot(
                 df_plot, type='candle', style='yahoo', volume=True, addplot=apds, 
-                savefig=chart_file, title=f"{sym} 15m | TOP EXHAUSTION (BTC: {btc_trend})", tight_layout=True
+                savefig=chart_file, title=f"{sym} 15m | FULL CORRECTION SIGNAL", tight_layout=True
             )
 
-            text = f"🏆 <b>ЛИДЕР РОСТА: ИСТОЩЕНИЕ!</b>\n"
+            text = f"🩸 <b>НАЧАЛО КОРРЕКЦИИ (ГЛУБОКИЙ СЛИВ)!</b>\n"
             text += f"🏦 <b>{ex}</b> | 🪙 <b>{sym.split('_')[0]}</b>\n\n"
             text += f"🔥 <b>Рост 24ч: {change24h:+.1f}%</b>\n"
             text += f"💰 Текущая цена: <code>{current_price:.4f}</code>\n\n"
             text += f"🌡 <b>Индикаторы:</b>\n"
-            text += f"├ RSI: <b>{rsi:.1f}</b> 🔥\n"
-            text += f"└ Stoch: <b>{stoch_k:.1f}</b> 🔥\n\n"
-            text += f"🎯 <b>Цели (Куда упадет):</b>\n{target_text}\n"
-            text += f"<i>👆 BTC в медвежьем тренде, значит шорт безопасен.</i>"
+            text += f"├ RSI: <b>{rsi:.1f}</b> (Экстрим)\n"
+            text += f"└ Stoch: <b>{stoch_k:.1f}</b> (Экстрим)\n\n"
+            text += f"🕯 <b>Паттерн:</b> Медвежье поглощение\n\n"
+            text += f"🎯 <b>Цели коррекции (1H/4H):</b>\n{target_text}\n"
+            text += f"<i>👆 Это глубокие уровни. Потенциал падения от 5%!</i>"
 
             send_telegram_photo(chart_file, text)
             if os.path.exists(chart_file): os.remove(chart_file)
