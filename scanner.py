@@ -13,9 +13,9 @@ HEADERS = {'User-Agent': 'Mozilla/5.0'}
 # ==========================================
 # НАСТРОЙКИ БОТА
 # ==========================================
-MIN_VOLUME_USDT = 3_000_000  # Минимальный объем торгов (чтобы отсеять мусор)
-MIN_24H_CHANGE = 10.0        # Ищем только те монеты, что выросли за сутки от 10%
-MAX_SIGNALS_PER_RUN = 5      # Максимум сигналов за один запуск (чтобы не спамить)
+MIN_VOLUME_USDT = 3_000_000  # Минимальный объем торгов (отсеиваем мусор)
+MIN_24H_CHANGE = 10.0        # Ищем монеты с ростом от 10% за сутки
+MAX_SIGNALS_PER_RUN = 5      # Максимум сигналов за один запуск
 
 def send_telegram_photo(photo_path, caption):
     """Отправка графика в Telegram"""
@@ -72,7 +72,7 @@ def get_intraday_emas(sym, exchange, current_price):
             for span in [7, 14, 28, 50]:
                 if len(df) >= span:
                     val = df['close'].ewm(span=span, adjust=False).mean().iloc[-1]
-                    # Нам нужны только EMA, которые ВЫШЕ текущей цены (куда лететь для шорта)
+                    # Нам нужны только EMA, которые ВЫШЕ текущей цены (цели для шорта)
                     if val > current_price:
                         diff_pct = ((val - current_price) / current_price) * 100
                         if diff_pct <= 3.0: # Ищем только близкие цели (до 3%)
@@ -97,7 +97,7 @@ def get_15m_data(sym, exchange):
                     'close': data['close'], 'volume': data['vol']
                 })
         elif exchange == 'Bitget':
-            res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity=15m&limit=100", headers=HEADERS, timeout=3).json()
+            res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity=15m&limit=200", headers=HEADERS, timeout=3).json()
             if res.get('code') == '00000':
                 data = res['data']
                 df = pd.DataFrame(data, columns=['time', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
@@ -199,9 +199,11 @@ def main():
         else:
             ema_text = "⚠️ <i>Ближайших EMA (1H/15m) над ценой нет.</i>"
 
-        # 4. Рисуем график с RSI и Stoch
+        # 4. Рисуем график с RSI и Stoch (100 СВЕЧЕЙ)
         chart_file = f"{sym}_scalp.png"
-        df_plot = df.copy()
+        
+        # ИСПРАВЛЕНИЕ: Берем 100 свечей для графика
+        df_plot = df.tail(100).copy() 
         df_plot.set_index('time', inplace=True)
         
         apds = [
@@ -210,7 +212,7 @@ def main():
         ]
         
         mpf.plot(
-            df_plot.tail(40), 
+            df_plot, 
             type='candle', style='yahoo', volume=True, addplot=apds, 
             savefig=chart_file, title=f"{sym} 15m | RSI: {rsi:.0f} Stoch: {stoch_k:.0f}", 
             tight_layout=True
