@@ -11,18 +11,12 @@ CHAT_ID = os.environ.get("CHAT_ID")
 HEADERS = {'User-Agent': 'Mozilla/5.0'}
 
 # ==========================================
-# НАСТРОЙКИ БОТА
+# НАСТРОЙКИ БОТА (РЕЖИМ ОТЛАДКИ)
 # ==========================================
-MIN_VOLUME_USDT = 3_000_000  # Снизили до 3 млн, чтобы охватить больше монет
-MIN_24H_GROWTH = 10.0        # Для лидеров роста (от 10%)
-MAX_24H_DROP = -5.0          # Для падающих монет (упали от -5%)
-MAX_SIGNALS_PER_RUN = 5
-
-def send_telegram_text(text):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    try:
-        requests.post(url, data={'chat_id': CHAT_ID, 'text': text, 'parse_mode': 'HTML'}, headers=HEADERS, timeout=10)
-    except Exception as e: print(f"TG text error: {e}")
+MIN_VOLUME_USDT = 1_000_000  # Снизили объем до 1 млн
+MIN_24H_GROWTH = 2.0         # Ищем рост от 2%
+MAX_24H_DROP = -1.0          # Ищем падение от -1%
+MAX_SIGNALS_PER_RUN = 3      
 
 def send_telegram_photo(photo_path, caption):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
@@ -31,33 +25,21 @@ def send_telegram_photo(photo_path, caption):
             requests.post(url, files={'photo': photo}, data={'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'HTML'}, headers=HEADERS, timeout=15)
     except Exception as e: print(f"TG photo error: {e}")
 
-# ==========================================
-# ИНДИКАТОРЫ (RSI + STOCHASTIC + EMA20)
-# ==========================================
 def calculate_indicators(df):
-    # RSI
     delta = df['close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
     rs = gain / (loss + 1e-9)
     df['rsi'] = 100 - (100 / (1 + rs))
     
-    # Stochastic
     low14 = df['low'].rolling(window=14).min()
     high14 = df['high'].rolling(window=14).max()
     df['stoch_k'] = 100 * (df['close'] - low14) / (high14 - low14 + 1e-9)
-    
-    # EMA 20
     df['ema20'] = df['close'].ewm(span=20, adjust=False).mean()
-    
     return df
 
-# ==========================================
-# ПОИСК ЦЕЛЕЙ СНИЗУ (1H и 15m) ДЛЯ ВСЕХ БИРЖ
-# ==========================================
 def get_target_emas(sym, exchange, current_price):
     emas = {}
-    
     if exchange == 'MEXC':
         timeframes = [("Min60", "1H"), ("Min15", "15m")]
     elif exchange == 'Bitget':
@@ -87,22 +69,17 @@ def get_target_emas(sym, exchange, current_price):
             df = pd.DataFrame({'close': closes})
             if len(df) < 50: continue
 
-            for span in [7, 14, 28, 50, 100]:
+            for span in [7, 14, 28, 50]:
                 if len(df) >= span:
                     val = df['close'].ewm(span=span, adjust=False).mean().iloc[-1]
                     if val < current_price:
                         diff_pct = ((current_price - val) / current_price) * 100
-                        if 1.0 <= diff_pct <= 8.0: 
+                        if 0.1 <= diff_pct <= 10.0: 
                             emas[f"{tf_name} EMA {span}"] = {'val': val, 'diff': diff_pct}
             time.sleep(0.1)
-        except Exception as e:
-            print(f"Error getting targets for {exchange} {sym}: {e}")
-            pass
+        except: pass
     return dict(sorted(emas.items(), key=lambda item: item[1]['diff']))
 
-# ==========================================
-# СБОР 15M ДАННЫХ ДЛЯ ВСЕХ БИРЖ
-# ==========================================
 def get_15m_data(sym, exchange):
     try:
         if exchange == 'MEXC':
@@ -128,7 +105,7 @@ def get_15m_data(sym, exchange):
             df = pd.DataFrame(data)
             df['time'] = pd.to_datetime(df['time'].astype(int), unit='ms')
             for col in ['open', 'high', 'low', 'close']: df[col] = df[col].astype(float)
-            df['volume'] = df['baseVol'].astype(float) # Берем объем в базовой валюте
+            df['volume'] = df['baseVol'].astype(float)
             return df[['time', 'open', 'high', 'low', 'close', 'volume']]
             
     except Exception as e:
@@ -136,9 +113,6 @@ def get_15m_data(sym, exchange):
         pass
     return None
 
-# ==========================================
-# СБОР ВСЕХ МОНЕТ (ЛИДЕРЫ + ПАДАЮЩИЕ) С 3 БИРЖ
-# ==========================================
 def get_all_volatile_coins():
     coins = []
     
@@ -152,7 +126,7 @@ def get_all_volatile_coins():
                     change = float(c.get('riseFallRate', 0)) * 100
                     if vol > MIN_VOLUME_USDT and (change >= MIN_24H_GROWTH or change <= MAX_24H_DROP):
                         coins.append({'ex': 'MEXC', 'sym': c['symbol'], 'price': float(c['lastPrice']), 'change24h': change})
-    except: pass
+    except Exception as e: print(f"MEXC err: {e}")
     
     # --- BITGET ---
     try:
@@ -164,7 +138,7 @@ def get_all_volatile_coins():
                     change = float(c.get('change24h', 0)) * 100
                     if vol > MIN_VOLUME_USDT and (change >= MIN_24H_GROWTH or change <= MAX_24H_DROP):
                         coins.append({'ex': 'Bitget', 'sym': c['symbol'], 'price': float(c['lastPr']), 'change24h': change})
-    except: pass
+    except Exception as e: print(f"Bitget err: {e}")
 
     # --- BITUNIX ---
     try:
@@ -180,17 +154,18 @@ def get_all_volatile_coins():
                         change = ((last_price - open_price) / open_price) * 100
                         if vol > MIN_VOLUME_USDT and (change >= MIN_24H_GROWTH or change <= MAX_24H_DROP):
                             coins.append({'ex': 'Bitunix', 'sym': sym, 'price': last_price, 'change24h': change})
+        else:
+            print(f"Bitunix API Error: {res}")
     except Exception as e:
         print(f"Error fetching Bitunix tickers: {e}")
 
+    print(f"--- ИТОГО НАЙДЕНО ВОЛАТИЛЬНЫХ МОНЕТ: {len(coins)} ---")
     return sorted(coins, key=lambda x: abs(x['change24h']), reverse=True)
 
 def main():
     if not BOT_TOKEN or not CHAT_ID: sys.exit(1)
     
     all_coins = get_all_volatile_coins()
-    print(f"Найдено волатильных монет: {len(all_coins)}")
-    
     found = 0
     
     for coin in all_coins:
@@ -212,15 +187,14 @@ def main():
         is_signal = False
         signal_type = ""
         
-        # 1. ЛИДЕР РОСТА (ПЕРЕГРЕВ)
+        # 🚨 ОТЛАДКА: Сниженные пороги
         if change24h >= MIN_24H_GROWTH:
-            if (rsi > 70 and stoch_k > 80) and (last['close'] < last['open']):
+            if (rsi > 50 and stoch_k > 50) and (last['close'] < last['open']):
                 is_signal = True
                 signal_type = "ЛИДЕР РОСТА (Разворот)"
                 
-        # 2. ПАДАЮЩАЯ МОНЕТА (ИМПУЛЬСНЫЙ СЛИВ)
         elif change24h <= MAX_24H_DROP:
-            if current_impulse <= -1.5 and current_price < ema20:
+            if current_impulse <= -0.5 and current_price < ema20:
                 is_signal = True
                 signal_type = "ИМПУЛЬСНЫЙ СЛИВ (Продолжение)"
 
@@ -248,20 +222,13 @@ def main():
                 savefig=chart_file, title=f"{sym} 15m | {signal_type} ({ex})", tight_layout=True
             )
 
-            text = f"🩸 <b>СИГНАЛ: {signal_type}</b>\n"
+            text = f"🩸 <b>ТЕСТ-СИГНАЛ: {signal_type}</b>\n"
             text += f"🏦 <b>{ex}</b> | 🪙 <b>{sym}</b>\n\n"
             text += f"📊 <b>Изм. 24ч: {change24h:+.1f}%</b>\n"
             text += f"⚡️ <b>Импульс 15м: {current_impulse:+.2f}%</b>\n"
             text += f"💰 Цена: <code>{current_price:.4f}</code>\n\n"
-            text += f"🌡 <b>Индикаторы:</b>\n"
-            text += f"├ RSI: <b>{rsi:.1f}</b>\n"
-            text += f"└ Stoch: <b>{stoch_k:.1f}</b>\n\n"
-            text += f"🎯 <b>Цели (Куда упадет):</b>\n{target_text}\n"
-            
-            if signal_type == "ЛИДЕР РОСТА (Разворот)":
-                text += f"<i>👆 Толпа скупила всё. Ждем слива от хая!</i>"
-            else:
-                text += f"<i>👆 Монета уже в сливе. Шортим по тренду вниз!</i>"
+            text += f"🌡 <b>Индикаторы:</b> RSI <b>{rsi:.1f}</b> | Stoch <b>{stoch_k:.1f}</b>\n\n"
+            text += f"🎯 <b>Цели:</b>\n{target_text}\n"
 
             send_telegram_photo(chart_file, text)
             if os.path.exists(chart_file): os.remove(chart_file)
