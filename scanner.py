@@ -16,6 +16,7 @@ MIN_VOLUME_USDT = float(os.getenv("MIN_VOLUME_USDT", "2000000"))
 MAX_SIGNALS_PER_RUN = int(os.getenv("MAX_SIGNALS_PER_RUN", "5"))
 MIN_RR = float(os.getenv("MIN_RR", "2.0"))
 MIN_SIGNAL_SCORE = int(os.getenv("MIN_SIGNAL_SCORE", "5"))
+SIGNAL_MODE = os.getenv("SIGNAL_MODE", "both").strip().lower()  # strict, early, both
 REQUEST_TIMEOUT = 10
 HEADERS = {"User-Agent": "Mozilla/5.0 CryptoReversalScanner/2.0"}
 SESSION = requests.Session()
@@ -407,12 +408,24 @@ def make_trade_plan(df15, df1h, df4h, direction):
 # ----------------------------- SIGNAL SCORING -----------------------------
 
 def analyze_coin(coin):
+    """Analyze once and evaluate both strict and early setups from the same candles.
+
+    Returns (signals, diagnostics). A coin can qualify in both modes; main() keeps
+    the strict signal when both qualify to avoid duplicate Telegram alerts.
+    """
     symbol, exchange = coin["symbol"], coin["exchange"]
+    stats = {"data_error": 0, "strict_setup": 0, "early_setup": 0,
+             "strict_score": 0, "early_score": 0,
+             "strict_plan": 0, "early_plan": 0,
+             "strict_signal": 0, "early_signal": 0,
+             "rsi_stoch": 0, "cross_or_candle": 0, "price_action": 0,
+             "volume": 0}
+
     df15 = fetch_candles(symbol, exchange, "15m")
     if df15 is None:
-        return None
+        stats["data_error"] = 1
+        return [], stats
     df15 = add_indicators(df15)
-
     df1h = fetch_candles(symbol, exchange, "1h")
     df4h = fetch_candles(symbol, exchange, "4h")
     if df1h is not None:
@@ -421,64 +434,84 @@ def analyze_coin(coin):
         df4h = add_indicators(df4h)
 
     last = df15.iloc[-1]
-    prev = df15.iloc[-2]
+    recent = df15.tail(4)
     avg_vol = df15["volume"].iloc[-21:-1].mean()
     vol_ratio = float(last["volume"] / (avg_vol + 1e-12))
+    long_pa = candle_confirmation(df15, "LONG")
+    short_pa = candle_confirmation(df15, "SHORT")
+    green = float(last["close"]) > float(last["open"])
+    red = float(last["close"]) < float(last["open"])
+    trend1h, trend4h = trend_state(df1h), trend_state(df4h)
+    outputs = []
 
-    # Look for oversold/overbought condition within the last 4 closed bars.
-    recent = df15.tail(4)
-    long_setup = (
-        float(recent["rsi"].min()) < 35 and
-        float(recent["stoch_k"].min()) < 25 and
-        float(last["stoch_k"]) > float(last["stoch_d"]) and
-        float(last["close"]) > float(last["open"]) and
-        candle_confirmation(df15, "LONG") and
-        vol_ratio >= 1.0
-    )
-    short_setup = (
-        float(recent["rsi"].max()) > 65 and
-        float(recent["stoch_k"].max()) > 75 and
-        float(last["stoch_k"]) < float(last["stoch_d"]) and
-        float(last["close"]) < float(last["open"]) and
-        candle_confirmation(df15, "SHORT") and
-        vol_ratio >= 1.0
-    )
+    # Strict mode preserves the original, higher-selectivity thresholds.
+    # Early mode widens the reversal zone and relaxes volume/price-action filters.
+    modes = [
+        ("STRICT", 35, 65, 25, 75, 1.0, True, MIN_SIGNAL_SCORE),
+        ("EARLY", 40, 60, 35, 65, 0.8, False, 4),
+    ]
+    selected_mode = SIGNAL_MODE if SIGNAL_MODE in ("strict", "early", "both") else "both"
+    if selected_mode == "strict":
+        modes = modes[:1]
+    elif selected_mode == "early":
+        modes = modes[1:]
 
-    if not long_setup and not short_setup:
-        return None
+    for mode, rsi_low, rsi_high, stoch_low, stoch_high, min_vol, require_pa, min_score in modes:
+        long_zone = float(recent["rsi"].min()) < rsi_low and float(recent["stoch_k"].min()) < stoch_low
+        short_zone = float(recent["rsi"].max()) > rsi_high and float(recent["stoch_k"].max()) > stoch_high
+        if not long_zone and not short_zone:
+            stats["rsi_stoch"] += 1
+            continue
 
-    direction = "LONG" if long_setup else "SHORT"
-    trend1h = trend_state(df1h)
-    trend4h = trend_state(df4h)
+        long_setup = long_zone and float(last["stoch_k"]) > float(last["stoch_d"]) and green
+        short_setup = short_zone and float(last["stoch_k"]) < float(last["stoch_d"]) and red
+        if not long_setup and not short_setup:
+            stats["cross_or_candle"] += 1
+            continue
 
-    # Score quality; higher volume and higher timeframe alignment add confidence.
-    score = 3  # RSI/Stoch reversal setup
-    score += 1  # price-action confirmation
-    if vol_ratio >= 1.5:
-        score += 1
-    if direction == "LONG":
-        if trend1h == "BULL": score += 1
-        if trend4h == "BULL": score += 1
-        if trend1h == "BEAR" and trend4h == "BEAR": score -= 1
-    else:
-        if trend1h == "BEAR": score += 1
-        if trend4h == "BEAR": score += 1
-        if trend1h == "BULL" and trend4h == "BULL": score -= 1
+        direction = "LONG" if long_setup else "SHORT"
+        pa_ok = long_pa if direction == "LONG" else short_pa
+        if require_pa and not pa_ok:
+            stats["price_action"] += 1
+            continue
+        if vol_ratio < min_vol:
+            stats["volume"] += 1
+            continue
 
-    if score < MIN_SIGNAL_SCORE:
-        return None
+        score = 3
+        if pa_ok:
+            score += 1
+        if vol_ratio >= 1.5:
+            score += 1
+        if direction == "LONG":
+            if trend1h == "BULL": score += 1
+            if trend4h == "BULL": score += 1
+            if trend1h == "BEAR" and trend4h == "BEAR": score -= 1
+        else:
+            if trend1h == "BEAR": score += 1
+            if trend4h == "BEAR": score += 1
+            if trend1h == "BULL" and trend4h == "BULL": score -= 1
 
-    plan = make_trade_plan(df15, df1h, df4h, direction)
-    if not plan:
-        return None
+        key = mode.lower()
+        stats[f"{key}_setup"] += 1
+        if score < min_score:
+            stats[f"{key}_score"] += 1
+            continue
 
-    return {
-        "exchange": exchange, "symbol": symbol, "direction": direction,
-        "score": score, "volume24": coin["volume"], "vol_ratio": vol_ratio,
-        "rsi": float(last["rsi"]), "stoch_k": float(last["stoch_k"]),
-        "stoch_d": float(last["stoch_d"]), "trend1h": trend1h,
-        "trend4h": trend4h, "plan": plan, "df": df15
-    }
+        plan = make_trade_plan(df15, df1h, df4h, direction)
+        if not plan:
+            stats[f"{key}_plan"] += 1
+            continue
+
+        stats[f"{key}_signal"] += 1
+        outputs.append({
+            "exchange": exchange, "symbol": symbol, "direction": direction,
+            "mode": mode, "score": score, "volume24": coin["volume"],
+            "vol_ratio": vol_ratio, "rsi": float(last["rsi"]),
+            "stoch_k": float(last["stoch_k"]), "stoch_d": float(last["stoch_d"]),
+            "trend1h": trend1h, "trend4h": trend4h, "plan": plan, "df": df15
+        })
+    return outputs, stats
 
 
 # ----------------------------- TELEGRAM / CHART -----------------------------
@@ -542,7 +575,7 @@ def build_caption(s):
     lines = [
         f"{emoji} <b>{s['direction']} | REVERSAL SCANNER</b>",
         f"🏦 <b>{s['exchange']}</b> | 🪙 <b>{s['symbol']}</b>",
-        f"⭐ Качество: <b>{s['score']}/7</b>",
+        f"⭐ Качество: <b>{s['score']}/7</b> | Режим: <b>{s.get('mode', 'STRICT')}</b>",
         "",
         f"💰 Вход: <code>{fmt_price(p['entry'])}</code>",
         f"🛑 Стоп: <code>{fmt_price(p['stop'])}</code>  ({p['risk_pct']:.2f}%)",
@@ -565,39 +598,54 @@ def main():
         log.error("Set BOT_TOKEN and CHAT_ID in environment variables.")
         sys.exit(1)
 
+    mode = SIGNAL_MODE if SIGNAL_MODE in ("strict", "early", "both") else "both"
+    log.info("Signal mode: %s", mode.upper())
     coins = get_all_coins()
     log.info("Coins passing 24h volume filter: %s", len(coins))
 
     signals = []
     checked = 0
+    totals = {"data_error": 0, "strict_setup": 0, "early_setup": 0,
+              "strict_score": 0, "early_score": 0,
+              "strict_plan": 0, "early_plan": 0,
+              "strict_signal": 0, "early_signal": 0,
+              "rsi_stoch": 0, "cross_or_candle": 0, "price_action": 0,
+              "volume": 0}
     for coin in coins:
         checked += 1
         try:
-            signal = analyze_coin(coin)
-            if signal:
-                signals.append(signal)
-                log.info("Candidate: %s %s %s score=%s",
-                         signal["exchange"], signal["symbol"],
-                         signal["direction"], signal["score"])
+            found, stats = analyze_coin(coin)
+            for key, value in stats.items():
+                totals[key] += value
+            if found:
+                # In BOTH mode, prefer STRICT over EARLY for the same pair/direction.
+                found.sort(key=lambda x: 0 if x["mode"] == "STRICT" else 1)
+                chosen = found[0]
+                signals.append(chosen)
+                log.info("Candidate: %s %s %s mode=%s score=%s",
+                         chosen["exchange"], chosen["symbol"], chosen["direction"],
+                         chosen["mode"], chosen["score"])
         except Exception as exc:
-            log.warning("Analysis error %s %s: %s",
-                        coin["exchange"], coin["symbol"], exc)
-
-        # Be polite to public exchange APIs.
+            log.warning("Analysis error %s %s: %s", coin["exchange"], coin["symbol"], exc)
         time.sleep(0.08)
 
-    # Best quality first, then highest quote volume.
     signals.sort(key=lambda x: (x["score"], x["volume24"]), reverse=True)
     selected = signals[:MAX_SIGNALS_PER_RUN]
-    log.info("Checked %s coins; candidates=%s; sending=%s",
-             checked, len(signals), len(selected))
+    log.info("Checked %s coins; candidates=%s; sending=%s", checked, len(signals), len(selected))
+    log.info("DIAGNOSTICS | data_errors=%s | no_RSI_Stoch_zone=%s | no_cross_or_candle=%s | no_price_action=%s | low_volume=%s",
+             totals["data_error"], totals["rsi_stoch"], totals["cross_or_candle"],
+             totals["price_action"], totals["volume"])
+    log.info("DIAGNOSTICS | strict_setup=%s | strict_score_reject=%s | strict_plan_reject=%s | strict_signals=%s",
+             totals["strict_setup"], totals["strict_score"], totals["strict_plan"], totals["strict_signal"])
+    log.info("DIAGNOSTICS | early_setup=%s | early_score_reject=%s | early_plan_reject=%s | early_signals=%s",
+             totals["early_setup"], totals["early_score"], totals["early_plan"], totals["early_signal"])
 
     for signal in selected:
         chart_path = None
         try:
             chart_path = create_chart(signal)
             send_telegram_photo(chart_path, build_caption(signal))
-            log.info("Sent %s %s", signal["exchange"], signal["symbol"])
+            log.info("Sent %s %s mode=%s", signal["exchange"], signal["symbol"], signal["mode"])
             time.sleep(1)
         except Exception as exc:
             log.error("Send/chart error for %s: %s", signal["symbol"], exc)
