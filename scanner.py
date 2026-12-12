@@ -1,233 +1,610 @@
 import os
+import sys
+import time
+import math
+import logging
+from datetime import datetime, timezone
+
 import requests
 import pandas as pd
 import mplfinance as mpf
-import sys
-import time
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-CHAT_ID = os.environ.get("CHAT_ID")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHAT_ID = os.getenv("CHAT_ID")
 
-HEADERS = {'User-Agent': 'Mozilla/5.0'}
+MIN_VOLUME_USDT = float(os.getenv("MIN_VOLUME_USDT", "2000000"))
+MAX_SIGNALS_PER_RUN = int(os.getenv("MAX_SIGNALS_PER_RUN", "5"))
+MIN_RR = float(os.getenv("MIN_RR", "2.0"))
+MIN_SIGNAL_SCORE = int(os.getenv("MIN_SIGNAL_SCORE", "5"))
+REQUEST_TIMEOUT = 10
+HEADERS = {"User-Agent": "Mozilla/5.0 CryptoReversalScanner/2.0"}
+SESSION = requests.Session()
+SESSION.headers.update(HEADERS)
 
-# ==========================================
-# НАСТРОЙКИ
-# ==========================================
-MIN_VOLUME_USDT = 2_000_000  # Объем от 2 млн
-MAX_SIGNALS_PER_RUN = 5      # Максимум 5 сигналов за раз
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO"),
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+log = logging.getLogger("scanner")
 
-def send_telegram_photo(photo_path, caption):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+
+# ----------------------------- HTTP / DATA -----------------------------
+
+def get_json(url, params=None):
+    response = SESSION.get(url, params=params, timeout=REQUEST_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
+def to_float(value, default=0.0):
     try:
-        with open(photo_path, 'rb') as photo:
-            requests.post(url, files={'photo': photo}, data={'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'HTML'}, headers=HEADERS, timeout=15)
-    except Exception as e: print(f"TG photo error: {e}")
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
-# ==========================================
-# ИНДИКАТОРЫ (RSI + STOCHASTIC)
-# ==========================================
-def calculate_indicators(df):
-    # RSI
-    delta = df['close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    rs = gain / (loss + 1e-9)
-    df['rsi'] = 100 - (100 / (1 + rs))
-    
-    # Stochastic
-    low14 = df['low'].rolling(window=14).min()
-    high14 = df['high'].rolling(window=14).max()
-    df['stoch_k'] = 100 * (df['close'] - low14) / (high14 - low14 + 1e-9)
-    
-    return df
 
-# ==========================================
-# ПОИСК ЦЕЛЕЙ (Куда пойдет цена)
-# ==========================================
-def get_target_emas(sym, exchange, current_price, direction):
-    emas = {}
-    if exchange == 'MEXC':
-        timeframes = [("Min60", "1H"), ("Min15", "15m")]
-    elif exchange == 'Bitget':
-        timeframes = [("1H", "1H"), ("15m", "15m")]
-    elif exchange == 'Bitunix':
-        timeframes = [("1h", "1H"), ("15m", "15m")]
-    else:
-        return emas
+def normalize_df(rows, exchange):
+    """Convert exchange candle rows into ascending OHLCV DataFrame."""
+    if not rows:
+        return None
 
-    for tf, tf_name in timeframes:
-        try:
-            if exchange == 'MEXC':
-                res = requests.get(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval={tf}", headers=HEADERS, timeout=3).json()
-                if not res.get('success'): continue
-                closes = [float(c) for c in res['data']['close']]
-            elif exchange == 'Bitget':
-                res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity={tf}&limit=200", headers=HEADERS, timeout=3).json()
-                if res.get('code') != '00000': continue
-                closes = [float(c[4]) for c in res['data']]
-            elif exchange == 'Bitunix':
-                res = requests.get(f"https://fapi.bitunix.com/api/v1/futures/market/kline?symbol={sym}&interval={tf}&limit=200", headers=HEADERS, timeout=3).json()
-                if res.get('code') != 0: continue
-                closes = [float(item['close']) for item in res['data']]
-
-            df = pd.DataFrame({'close': closes})
-            if len(df) < 50: continue
-
-            for span in [7, 14, 28, 50]:
-                if len(df) >= span:
-                    val = df['close'].ewm(span=span, adjust=False).mean().iloc[-1]
-                    
-                    # Для ЛОНГА ищем цели СВЕРХУ (сопротивления)
-                    if direction == 'LONG' and val > current_price:
-                        diff_pct = ((val - current_price) / current_price) * 100
-                        if 0.5 <= diff_pct <= 5.0: 
-                            emas[f"{tf_name} EMA {span}"] = {'val': val, 'diff': diff_pct}
-                            
-                    # Для ШОРТА ищем цели СНИЗУ (поддержки)
-                    elif direction == 'SHORT' and val < current_price:
-                        diff_pct = ((current_price - val) / current_price) * 100
-                        if 0.5 <= diff_pct <= 5.0: 
-                            emas[f"{tf_name} EMA {span}"] = {'val': val, 'diff': diff_pct}
-            time.sleep(0.1)
-        except: pass
-    return dict(sorted(emas.items(), key=lambda item: item[1]['diff']))
-
-def get_15m_data(sym, exchange):
     try:
-        if exchange == 'MEXC':
-            res = requests.get(f"https://contract.mexc.com/api/v1/contract/kline/{sym}?interval=Min15", headers=HEADERS, timeout=3).json()
-            if not res.get('success'): return None
-            data = res['data']
-            return pd.DataFrame({'time': pd.to_datetime(data['time'], unit='s'), 'open': data['open'], 'high': data['high'], 'low': data['low'], 'close': data['close'], 'volume': data['vol']})
-        elif exchange == 'Bitget':
-            res = requests.get(f"https://api.bitget.com/api/v2/mix/market/candles?symbol={sym}&productType=USDT-FUTURES&granularity=15m&limit=200", headers=HEADERS, timeout=3).json()
-            if res.get('code') != '00000': return None
-            data = res['data']
-            df = pd.DataFrame(data, columns=['time', 'open', 'high', 'low', 'close', 'volume', 'turnover'])
-            df = df.iloc[::-1]
-            df['time'] = pd.to_datetime(df['time'].astype(float), unit='ms')
-            for col in ['open', 'high', 'low', 'close', 'volume']: df[col] = df[col].astype(float)
-            return df
-        elif exchange == 'Bitunix':
-            res = requests.get(f"https://fapi.bitunix.com/api/v1/futures/market/kline?symbol={sym}&interval=15m&limit=200", headers=HEADERS, timeout=3).json()
-            if res.get('code') != 0: return None
-            data = res['data']
-            df = pd.DataFrame(data)
-            df['time'] = pd.to_datetime(df['time'].astype(int), unit='ms')
-            for col in ['open', 'high', 'low', 'close']: df[col] = df[col].astype(float)
-            df['volume'] = df['baseVol'].astype(float)
-            return df[['time', 'open', 'high', 'low', 'close', 'volume']]
-    except: pass
-    return None
+        if exchange == "MEXC":
+            # MEXC contract kline returns parallel arrays, handled elsewhere.
+            return None
+
+        if exchange == "Bitget":
+            # [timestamp, open, high, low, close, baseVolume, quoteVolume]
+            df = pd.DataFrame(
+                rows,
+                columns=["time", "open", "high", "low", "close", "volume", "turnover"]
+            )
+            df["time"] = pd.to_datetime(pd.to_numeric(df["time"]), unit="ms", utc=True)
+        else:
+            # Bitunix commonly returns dict rows.
+            df = pd.DataFrame(rows)
+            time_col = "time" if "time" in df.columns else "timestamp"
+            df["time"] = pd.to_datetime(pd.to_numeric(df[time_col]), unit="ms", utc=True)
+            if "baseVol" in df.columns:
+                df["volume"] = df["baseVol"]
+            elif "volume" not in df.columns:
+                df["volume"] = 0
+
+        for col in ["open", "high", "low", "close", "volume"]:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+
+        df = df[["time", "open", "high", "low", "close", "volume"]]
+        df = df.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
+        return df if len(df) else None
+    except Exception as exc:
+        log.debug("Candle normalization failed (%s): %s", exchange, exc)
+        return None
+
+
+def fetch_candles(symbol, exchange, timeframe="15m", limit=250):
+    try:
+        if exchange == "MEXC":
+            intervals = {"15m": "Min15", "1h": "Min60", "4h": "Hour4"}
+            interval = intervals[timeframe]
+            data = get_json(
+                f"https://contract.mexc.com/api/v1/contract/kline/{symbol}",
+                {"interval": interval, "limit": limit}
+            )
+            if not data.get("success"):
+                return None
+            d = data["data"]
+            df = pd.DataFrame({
+                "time": pd.to_datetime(d["time"], unit="s", utc=True),
+                "open": d["open"], "high": d["high"], "low": d["low"],
+                "close": d["close"], "volume": d.get("vol", d.get("amount", 0))
+            })
+            for col in ["open", "high", "low", "close", "volume"]:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+            df = df.dropna().sort_values("time").drop_duplicates("time").reset_index(drop=True)
+        elif exchange == "Bitget":
+            granularity = {"15m": "15m", "1h": "1H", "4h": "4H"}[timeframe]
+            data = get_json(
+                "https://api.bitget.com/api/v2/mix/market/candles",
+                {"symbol": symbol, "productType": "USDT-FUTURES",
+                 "granularity": granularity, "limit": str(limit)}
+            )
+            if data.get("code") != "00000":
+                return None
+            df = normalize_df(data.get("data"), exchange)
+        elif exchange == "Bitunix":
+            interval = {"15m": "15m", "1h": "1h", "4h": "4h"}[timeframe]
+            data = get_json(
+                "https://fapi.bitunix.com/api/v1/futures/market/kline",
+                {"symbol": symbol, "interval": interval, "limit": limit}
+            )
+            if data.get("code") not in (0, "0"):
+                return None
+            df = normalize_df(data.get("data"), exchange)
+        else:
+            return None
+
+        if df is None or len(df) < 60:
+            return None
+
+        # Remove the currently forming candle. Only fully closed bars are analyzed.
+        duration = pd.Timedelta(timeframe)
+        now = pd.Timestamp.now(tz="UTC")
+        df = df[df["time"] + duration <= now].copy().reset_index(drop=True)
+        return df if len(df) >= 60 else None
+    except Exception as exc:
+        log.debug("%s %s %s candle error: %s", exchange, symbol, timeframe, exc)
+        return None
+
 
 def get_all_coins():
     coins = []
-    # MEXC
+    # MEXC perpetual tickers
     try:
-        res = requests.get("https://contract.mexc.com/api/v1/contract/ticker", headers=HEADERS, timeout=10).json()
-        if res.get('success'):
-            for c in res['data']:
-                if c['symbol'].endswith('_USDT') and float(c.get('amount24', 0)) > MIN_VOLUME_USDT:
-                    coins.append({'ex': 'MEXC', 'sym': c['symbol'], 'price': float(c['lastPrice'])})
-    except: pass
-    # Bitget
+        data = get_json("https://contract.mexc.com/api/v1/contract/ticker")
+        if data.get("success"):
+            for item in data.get("data", []):
+                symbol = item.get("symbol", "")
+                quote_vol = to_float(item.get("amount24"))
+                price = to_float(item.get("lastPrice"))
+                if symbol.endswith("_USDT") and quote_vol >= MIN_VOLUME_USDT and price > 0:
+                    coins.append({"exchange": "MEXC", "symbol": symbol, "price": price,
+                                  "volume": quote_vol})
+    except Exception as exc:
+        log.warning("MEXC ticker error: %s", exc)
+
+    # Bitget USDT futures
     try:
-        res = requests.get("https://api.bitget.com/api/v2/mix/market/tickers?productType=USDT-FUTURES", headers=HEADERS, timeout=10).json()
-        if res.get('code') == '00000':
-            for c in res['data']:
-                if c['symbol'].endswith("USDT") and float(c.get('usdtVolume', 0)) > MIN_VOLUME_USDT:
-                    coins.append({'ex': 'Bitget', 'sym': c['symbol'], 'price': float(c['lastPr'])})
-    except: pass
-    # Bitunix
+        data = get_json(
+            "https://api.bitget.com/api/v2/mix/market/tickers",
+            {"productType": "USDT-FUTURES"}
+        )
+        if data.get("code") == "00000":
+            for item in data.get("data", []):
+                symbol = item.get("symbol", "")
+                quote_vol = to_float(item.get("usdtVolume"))
+                price = to_float(item.get("lastPr"))
+                if symbol.endswith("USDT") and quote_vol >= MIN_VOLUME_USDT and price > 0:
+                    coins.append({"exchange": "Bitget", "symbol": symbol, "price": price,
+                                  "volume": quote_vol})
+    except Exception as exc:
+        log.warning("Bitget ticker error: %s", exc)
+
+    # Bitunix USDT futures
     try:
-        res = requests.get("https://fapi.bitunix.com/api/v1/futures/market/tickers", headers=HEADERS, timeout=10).json()
-        if res.get('code') == 0:
-            for c in res['data']:
-                if c.get('symbol', '').endswith("USDT") and float(c.get('quoteVol', 0)) > MIN_VOLUME_USDT:
-                    coins.append({'ex': 'Bitunix', 'sym': c['symbol'], 'price': float(c.get('lastPrice', 0))})
-    except: pass
-    return coins
+        data = get_json("https://fapi.bitunix.com/api/v1/futures/market/tickers")
+        if data.get("code") in (0, "0"):
+            for item in data.get("data", []):
+                symbol = item.get("symbol", "")
+                quote_vol = to_float(item.get("quoteVol"))
+                price = to_float(item.get("lastPrice"))
+                if symbol.endswith("USDT") and quote_vol >= MIN_VOLUME_USDT and price > 0:
+                    coins.append({"exchange": "Bitunix", "symbol": symbol, "price": price,
+                                  "volume": quote_vol})
+    except Exception as exc:
+        log.warning("Bitunix ticker error: %s", exc)
+
+    # Avoid duplicate exchange/symbol pairs; rank later by liquidity.
+    unique = {}
+    for coin in coins:
+        unique[(coin["exchange"], coin["symbol"])] = coin
+    return sorted(unique.values(), key=lambda x: x["volume"], reverse=True)
+
+
+# ----------------------------- INDICATORS -----------------------------
+
+def add_indicators(df):
+    df = df.copy()
+    close = df["close"]
+    delta = close.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    # Wilder RSI (standard smoothing)
+    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, float("nan"))
+    df["rsi"] = 100 - (100 / (1 + rs))
+    df["rsi"] = df["rsi"].fillna(100)
+
+    lowest = df["low"].rolling(14).min()
+    highest = df["high"].rolling(14).max()
+    denom = (highest - lowest).replace(0, float("nan"))
+    df["stoch_k"] = (100 * (close - lowest) / denom).fillna(50)
+    df["stoch_d"] = df["stoch_k"].rolling(3).mean()
+
+    prev_close = close.shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+
+    for span in [20, 50, 100, 200]:
+        df[f"ema{span}"] = close.ewm(span=span, adjust=False).mean()
+
+    return df
+
+
+def candle_confirmation(df, direction):
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    recent = df.iloc[-5:-1]
+
+    if direction == "LONG":
+        bullish_engulf = (
+            last["close"] > last["open"] and
+            prev["close"] < prev["open"] and
+            last["close"] >= prev["open"] and
+            last["open"] <= prev["close"]
+        )
+        break_short_high = last["close"] > recent["high"].max()
+        return bool(bullish_engulf or break_short_high)
+
+    bearish_engulf = (
+        last["close"] < last["open"] and
+        prev["close"] > prev["open"] and
+        last["close"] <= prev["open"] and
+        last["open"] >= prev["close"]
+    )
+    break_short_low = last["close"] < recent["low"].min()
+    return bool(bearish_engulf or break_short_low)
+
+
+def trend_state(df):
+    """Return simple 1H/4H trend context."""
+    if df is None or len(df) < 55:
+        return "UNKNOWN"
+    last = df.iloc[-1]
+    if last["ema20"] > last["ema50"] and last["close"] > last["ema20"]:
+        return "BULL"
+    if last["ema20"] < last["ema50"] and last["close"] < last["ema20"]:
+        return "BEAR"
+    return "NEUTRAL"
+
+
+# ----------------------------- TARGET ENGINE -----------------------------
+
+def swing_levels(df, direction, lookback=120):
+    """Confirmed local pivots, excluding the newest bars to reduce repainting."""
+    levels = []
+    data = df.tail(lookback).reset_index(drop=True)
+    if len(data) < 10:
+        return levels
+
+    for i in range(2, len(data) - 2):
+        hi = data.loc[i, "high"]
+        lo = data.loc[i, "low"]
+        if hi >= data.loc[i-2:i+2, "high"].max():
+            levels.append(("Swing high", float(hi)))
+        if lo <= data.loc[i-2:i+2, "low"].min():
+            levels.append(("Swing low", float(lo)))
+    return levels
+
+
+def volume_profile_levels(df, bins=40):
+    """
+    Approximate Volume Profile: distributes each candle's volume to its typical price.
+    It is not exchange trade-by-price data and does not reproduce a true VP/footprint.
+    """
+    data = df.tail(150).copy()
+    if len(data) < 20:
+        return []
+    typical = (data["high"] + data["low"] + data["close"]) / 3
+    low, high = float(data["low"].min()), float(data["high"].max())
+    if high <= low:
+        return []
+    edges = [low + (high - low) * i / bins for i in range(bins + 1)]
+    idx = pd.cut(typical, bins=edges, labels=False, include_lowest=True)
+    profile = data.assign(bin=idx).groupby("bin")["volume"].sum()
+    if profile.empty:
+        return []
+    top_bins = profile.nlargest(5).index.tolist()
+    centers = [(edges[int(i)] + edges[int(i)+1]) / 2 for i in top_bins]
+    return [("Volume node", float(x)) for x in centers]
+
+
+def build_candidates(df15, df1h, df4h, direction):
+    candidates = []
+    current = float(df15.iloc[-1]["close"])
+
+    for tf_name, frame in [("15m", df15), ("1H", df1h), ("4H", df4h)]:
+        if frame is None or len(frame) < 30:
+            continue
+        for name, value in swing_levels(frame, direction):
+            candidates.append((f"{tf_name} {name}", value))
+        for span in [20, 50, 100, 200]:
+            col = f"ema{span}"
+            if col in frame.columns:
+                candidates.append((f"{tf_name} EMA{span}", float(frame.iloc[-1][col])))
+
+    for name, value in volume_profile_levels(df1h if df1h is not None else df15):
+        candidates.append((f"1H {name}", value))
+
+    # Keep only targets in the trade direction and remove near-duplicates.
+    filtered = []
+    for name, value in candidates:
+        if not math.isfinite(value) or value <= 0:
+            continue
+        distance = (value - current) / current * 100
+        if direction == "LONG" and 0.15 <= distance <= 15:
+            filtered.append((name, value, distance))
+        elif direction == "SHORT" and -15 <= distance <= -0.15:
+            filtered.append((name, value, abs(distance)))
+
+    filtered.sort(key=lambda x: x[2])
+    deduped = []
+    for item in filtered:
+        if all(abs(item[1] - old[1]) / current > 0.0015 for old in deduped):
+            deduped.append(item)
+    return deduped
+
+
+def make_trade_plan(df15, df1h, df4h, direction):
+    last = df15.iloc[-1]
+    entry = float(last["close"])
+    atr = float(last["atr"])
+    if not math.isfinite(atr) or atr <= 0:
+        return None
+
+    # Stop beyond recent local structure with an ATR safety buffer.
+    recent = df15.tail(8)
+    buffer = max(atr * 0.25, entry * 0.001)
+    if direction == "LONG":
+        structural_stop = float(recent["low"].min()) - buffer
+        atr_stop = entry - 1.5 * atr
+        stop = min(structural_stop, atr_stop)
+        risk = entry - stop
+    else:
+        structural_stop = float(recent["high"].max()) + buffer
+        atr_stop = entry + 1.5 * atr
+        stop = max(structural_stop, atr_stop)
+        risk = stop - entry
+
+    if risk <= 0 or risk / entry > 0.08:
+        return None
+
+    candidates = build_candidates(df15, df1h, df4h, direction)
+    # A valid target must offer at least the requested RR.
+    minimum_target = entry + MIN_RR * risk if direction == "LONG" else entry - MIN_RR * risk
+    valid = []
+    for name, price, _ in candidates:
+        if direction == "LONG" and price >= minimum_target:
+            valid.append((name, price))
+        elif direction == "SHORT" and price <= minimum_target:
+            valid.append((name, price))
+
+    # Add ATR extensions as fallback targets, clearly labelled as projections.
+    if direction == "LONG":
+        fallbacks = [("ATR projection 2R", entry + 2*risk),
+                     ("ATR projection 3R", entry + 3*risk),
+                     ("ATR projection 4R", entry + 4*risk)]
+    else:
+        fallbacks = [("ATR projection 2R", entry - 2*risk),
+                     ("ATR projection 3R", entry - 3*risk),
+                     ("ATR projection 4R", entry - 4*risk)]
+
+    for name, price in fallbacks:
+        if all(abs(price - p) / entry > 0.002 for _, p in valid):
+            valid.append((name, price))
+
+    valid.sort(key=lambda x: x[1], reverse=(direction == "SHORT"))
+    targets = []
+    for name, price in valid:
+        if all(abs(price - old[1]) / entry > 0.002 for old in targets):
+            targets.append((name, price))
+        if len(targets) == 3:
+            break
+
+    if len(targets) < 1:
+        return None
+
+    rr = [abs(price - entry) / risk for _, price in targets]
+    return {"entry": entry, "stop": stop, "risk_pct": risk / entry * 100,
+            "targets": targets, "rr": rr, "atr": atr}
+
+
+# ----------------------------- SIGNAL SCORING -----------------------------
+
+def analyze_coin(coin):
+    symbol, exchange = coin["symbol"], coin["exchange"]
+    df15 = fetch_candles(symbol, exchange, "15m")
+    if df15 is None:
+        return None
+    df15 = add_indicators(df15)
+
+    df1h = fetch_candles(symbol, exchange, "1h")
+    df4h = fetch_candles(symbol, exchange, "4h")
+    if df1h is not None:
+        df1h = add_indicators(df1h)
+    if df4h is not None:
+        df4h = add_indicators(df4h)
+
+    last = df15.iloc[-1]
+    prev = df15.iloc[-2]
+    avg_vol = df15["volume"].iloc[-21:-1].mean()
+    vol_ratio = float(last["volume"] / (avg_vol + 1e-12))
+
+    # Look for oversold/overbought condition within the last 4 closed bars.
+    recent = df15.tail(4)
+    long_setup = (
+        float(recent["rsi"].min()) < 35 and
+        float(recent["stoch_k"].min()) < 25 and
+        float(last["stoch_k"]) > float(last["stoch_d"]) and
+        float(last["close"]) > float(last["open"]) and
+        candle_confirmation(df15, "LONG") and
+        vol_ratio >= 1.0
+    )
+    short_setup = (
+        float(recent["rsi"].max()) > 65 and
+        float(recent["stoch_k"].max()) > 75 and
+        float(last["stoch_k"]) < float(last["stoch_d"]) and
+        float(last["close"]) < float(last["open"]) and
+        candle_confirmation(df15, "SHORT") and
+        vol_ratio >= 1.0
+    )
+
+    if not long_setup and not short_setup:
+        return None
+
+    direction = "LONG" if long_setup else "SHORT"
+    trend1h = trend_state(df1h)
+    trend4h = trend_state(df4h)
+
+    # Score quality; higher volume and higher timeframe alignment add confidence.
+    score = 3  # RSI/Stoch reversal setup
+    score += 1  # price-action confirmation
+    if vol_ratio >= 1.5:
+        score += 1
+    if direction == "LONG":
+        if trend1h == "BULL": score += 1
+        if trend4h == "BULL": score += 1
+        if trend1h == "BEAR" and trend4h == "BEAR": score -= 1
+    else:
+        if trend1h == "BEAR": score += 1
+        if trend4h == "BEAR": score += 1
+        if trend1h == "BULL" and trend4h == "BULL": score -= 1
+
+    if score < MIN_SIGNAL_SCORE:
+        return None
+
+    plan = make_trade_plan(df15, df1h, df4h, direction)
+    if not plan:
+        return None
+
+    return {
+        "exchange": exchange, "symbol": symbol, "direction": direction,
+        "score": score, "volume24": coin["volume"], "vol_ratio": vol_ratio,
+        "rsi": float(last["rsi"]), "stoch_k": float(last["stoch_k"]),
+        "stoch_d": float(last["stoch_d"]), "trend1h": trend1h,
+        "trend4h": trend4h, "plan": plan, "df": df15
+    }
+
+
+# ----------------------------- TELEGRAM / CHART -----------------------------
+
+def fmt_price(value):
+    if value >= 1000:
+        return f"{value:,.2f}"
+    if value >= 1:
+        return f"{value:.5f}".rstrip("0").rstrip(".")
+    return f"{value:.8f}".rstrip("0").rstrip(".")
+
+
+def create_chart(signal):
+    df = signal["df"].tail(100).copy()
+    df["time"] = pd.to_datetime(df["time"], utc=True).dt.tz_convert(None)
+    df = df.set_index("time")
+
+    entry = signal["plan"]["entry"]
+    stop = signal["plan"]["stop"]
+    levels = [entry, stop] + [p for _, p in signal["plan"]["targets"]]
+    line_colors = ["blue", "red"] + ["green"] * max(0, len(levels) - 2)
+    line_widths = [0.8, 1.2] + [0.8] * max(0, len(levels) - 2)
+    hlines = dict(hlines=levels, linewidths=line_widths,
+                  colors=line_colors, linestyle="dashed")
+    apds = [
+        mpf.make_addplot(df["rsi"], panel=2, ylabel="RSI", color="purple"),
+        mpf.make_addplot(df["stoch_k"], panel=3, ylabel="Stoch %K", color="blue"),
+        mpf.make_addplot(df["stoch_d"], panel=3, color="orange")
+    ]
+    path = f"/tmp/{signal['exchange']}_{signal['symbol']}_{signal['direction']}.png"
+    mpf.plot(
+        df, type="candle", style="yahoo", volume=True, addplot=apds,
+        hlines=hlines, panel_ratios=(6, 2, 2, 2),
+        title=f"{signal['symbol']} 15m | {signal['direction']} | {signal['exchange']}",
+        savefig=dict(fname=path, dpi=120, bbox_inches="tight"),
+        tight_layout=True
+    )
+    return path
+
+
+def send_telegram_photo(path, caption):
+    if not BOT_TOKEN or not CHAT_ID:
+        raise RuntimeError("BOT_TOKEN or CHAT_ID is missing")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto"
+    with open(path, "rb") as photo:
+        response = SESSION.post(
+            url,
+            files={"photo": photo},
+            data={"chat_id": CHAT_ID, "caption": caption, "parse_mode": "HTML"},
+            timeout=30
+        )
+    response.raise_for_status()
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram API error: {result}")
+
+
+def build_caption(s):
+    p = s["plan"]
+    emoji = "🟢" if s["direction"] == "LONG" else "🔴"
+    lines = [
+        f"{emoji} <b>{s['direction']} | REVERSAL SCANNER</b>",
+        f"🏦 <b>{s['exchange']}</b> | 🪙 <b>{s['symbol']}</b>",
+        f"⭐ Качество: <b>{s['score']}/7</b>",
+        "",
+        f"💰 Вход: <code>{fmt_price(p['entry'])}</code>",
+        f"🛑 Стоп: <code>{fmt_price(p['stop'])}</code>  ({p['risk_pct']:.2f}%)",
+        f"📊 RSI: <b>{s['rsi']:.1f}</b> | Stoch K/D: <b>{s['stoch_k']:.1f}/{s['stoch_d']:.1f}</b>",
+        f"📈 Объём: <b>x{s['vol_ratio']:.2f}</b>",
+        f"🧭 Тренд 1H/4H: <b>{s['trend1h']}/{s['trend4h']}</b>",
+        "",
+        "🎯 <b>Цели:</b>"
+    ]
+    for i, ((name, price), rr) in enumerate(zip(p["targets"], p["rr"]), 1):
+        lines.append(f"TP{i}: <code>{fmt_price(price)}</code> | RR 1:{rr:.2f} | {name}")
+    lines += ["", "<i>Сигнал по закрытым свечам. Цели — расчётные уровни, не гарантия достижения.</i>"]
+    caption = "\n".join(lines)
+    # Telegram photo caption limit is 1024 characters.
+    return caption[:1020]
+
 
 def main():
-    if not BOT_TOKEN or not CHAT_ID: sys.exit(1)
-    
-    all_coins = get_all_coins()
-    print(f"Всего монет для проверки: {len(all_coins)}")
-    
-    found = 0
-    for coin in all_coins:
-        if found >= MAX_SIGNALS_PER_RUN: break
-            
-        sym, ex, current_price = coin['sym'], coin['ex'], coin['price']
-        df = get_15m_data(sym, ex)
-        if df is None or len(df) < 30: continue
-        
-        df = calculate_indicators(df)
-        last = df.iloc[-1]
-        prev = df.iloc[-2]
-        
-        # Рассчитываем объем
-        vol_ratio = last['volume'] / (df['volume'].iloc[-20:-1].mean() + 1e-9)
-        
-        direction = None
+    if not BOT_TOKEN or not CHAT_ID:
+        log.error("Set BOT_TOKEN and CHAT_ID in environment variables.")
+        sys.exit(1)
 
-        # 🟢 ЛОГИКА ЛОНГА (Перепроданность + Отскок)
-        # RSI < 35, Stoch < 30, Зеленая свеча (цена начала расти)
-        if last['rsi'] < 35 and last['stoch_k'] < 30:
-            if last['close'] > last['open'] and vol_ratio > 1.0: # Есть отскок и объем
-                direction = 'LONG'
+    coins = get_all_coins()
+    log.info("Coins passing 24h volume filter: %s", len(coins))
 
-        # 🔴 ЛОГИКА ШОРТА (Перекупленность + Слив)
-        # RSI > 65, Stoch > 70, Красная свеча (цена начала падать)
-        elif last['rsi'] > 65 and last['stoch_k'] > 70:
-            if last['close'] < last['open'] and vol_ratio > 1.0:
-                direction = 'SHORT'
+    signals = []
+    checked = 0
+    for coin in coins:
+        checked += 1
+        try:
+            signal = analyze_coin(coin)
+            if signal:
+                signals.append(signal)
+                log.info("Candidate: %s %s %s score=%s",
+                         signal["exchange"], signal["symbol"],
+                         signal["direction"], signal["score"])
+        except Exception as exc:
+            log.warning("Analysis error %s %s: %s",
+                        coin["exchange"], coin["symbol"], exc)
 
-        if direction:
-            targets = get_target_emas(sym, ex, current_price, direction)
-            if not targets: continue
+        # Be polite to public exchange APIs.
+        time.sleep(0.08)
 
-            target_text = ""
-            for i, (name, data) in enumerate(targets.items()):
-                if i >= 3: break
-                sign = "+" if direction == 'LONG' else "-"
-                target_text += f"├ <b>{name}:</b> <code>{data['val']:.4f}</code> ({sign}{data['diff']:.1f}%)\n"
+    # Best quality first, then highest quote volume.
+    signals.sort(key=lambda x: (x["score"], x["volume24"]), reverse=True)
+    selected = signals[:MAX_SIGNALS_PER_RUN]
+    log.info("Checked %s coins; candidates=%s; sending=%s",
+             checked, len(signals), len(selected))
 
-            chart_file = f"{sym}_reversal.png"
-            df_plot = df.tail(100).copy()
-            df_plot.set_index('time', inplace=True)
-            
-            apds = [
-                mpf.make_addplot(df_plot['rsi'], panel=2, color='purple', ylabel='RSI'),
-                mpf.make_addplot(df_plot['stoch_k'], panel=3, color='blue', ylabel='Stoch')
-            ]
-            
-            mpf.plot(
-                df_plot, type='candle', style='yahoo', volume=True, addplot=apds, 
-                savefig=chart_file, title=f"{sym} 15m | {direction} REVERSAL ({ex})", tight_layout=True
-            )
-
-            emoji = "🟢" if direction == "LONG" else "🔴"
-            action = "ЛОНГ (Отскок)" if direction == "LONG" else "ШОРТ (Слив)"
-            
-            text = f"{emoji} <b>СИГНАЛ: {action}</b>\n"
-            text += f"🏦 <b>{ex}</b> | 🪙 <b>{sym}</b>\n\n"
-            text += f"🌡 <b>Индикаторы:</b>\n"
-            text += f"├ RSI: <b>{last['rsi']:.1f}</b>\n"
-            text += f"└ Stoch: <b>{last['stoch_k']:.1f}</b>\n"
-            text += f"📊 Объем: x{vol_ratio:.1f}\n\n"
-            text += f"💰 Цена: <code>{current_price:.4f}</code>\n\n"
-            text += f"🎯 <b>Цели:</b>\n{target_text}\n"
-            
-            if direction == "LONG":
-                text += f"<i>👆 Цена перепродана. Ждем отскока вверх!</i>"
-            else:
-                text += f"<i>👆 Цена перекуплена. Ждем слива вниз!</i>"
-
-            send_telegram_photo(chart_file, text)
-            if os.path.exists(chart_file): os.remove(chart_file)
-            found += 1
+    for signal in selected:
+        chart_path = None
+        try:
+            chart_path = create_chart(signal)
+            send_telegram_photo(chart_path, build_caption(signal))
+            log.info("Sent %s %s", signal["exchange"], signal["symbol"])
             time.sleep(1)
+        except Exception as exc:
+            log.error("Send/chart error for %s: %s", signal["symbol"], exc)
+        finally:
+            if chart_path and os.path.exists(chart_path):
+                os.remove(chart_path)
+
 
 if __name__ == "__main__":
     main()
